@@ -592,14 +592,14 @@
     <strong id="route-panel-heading">Draw route <span>Drag to move</span></strong>
     <button id="route-panel-minimize" type="button" aria-label="Minimize route panel" title="Minimize route panel" aria-expanded="true">−</button>
   </div>
-  <p id="route-drawing-status" role="status" aria-live="polite">Tap Draw route to start.</p>
+  <p id="route-drawing-status" role="status" aria-live="polite">Choose Draw route to start.</p>
   <p id="route-drawing-help">Then tap additional green dots to add segments on your route until you reach your destination. You can drag dots on the route to adjust the path; moving the last stop extends the route.</p>
   <div id="route-drawing-controls"></div>
   <h3 id="route-drawing-review-title" hidden>Streets in your route</h3>
   <ul id="route-drawing-review" aria-label="Streets in route order" hidden></ul>
   <div id="route-drawing-actions" hidden>
     <button id="route-rate-button" type="button" onclick="rateSelectedRoute()">Rate route</button>
-    <button id="route-redraw-button" type="button" onclick="redrawSelectedRoute()">Redraw</button>
+    <button id="route-redraw-button" type="button" onclick="redrawSelectedRoute()">Edit route</button>
     <button id="route-clear-button" type="button" onclick="clearSelectedRoute()">Clear route</button>
   </div>
 </section>
@@ -902,6 +902,57 @@ let routeDrawingControlObserver = null;
 let routeDrawingMousePointerId = null;
 let routeDrawingMousePointerCandidate = null;
 let routeDrawingWaypointClickHandled = false;
+let routeDrawingListenersInstalled = false;
+// The route graph covers every street seen while drawing, from whatever zoom it
+// was seen at. Tiles below zoom 14 carry simplified shapes, so a street is taken
+// from one zoom only, and the ends of new streets are snapped onto the existing
+// graph's intersections to close the small gaps between zooms.
+const ROUTE_GRAPH_MIN_ZOOM = 12;
+const ROUTE_GRAPH_SNAP_METERS = 4;
+let routeGraphConvert = null;
+let routeGraphKeys = new Set();
+let routeGraphSegmentZoom = new Map();
+let routeGraphStale = false;
+let routeCommittedEdges = new Set();
+let routeLastFinished = null;   // the last finished route, so Edit route can reopen it
+let routeDrawingEditing = null; // that route while it is being edited, to restore on cancel
+
+// Touch screens have no hover, double-click or keyboard, so they get their own wording.
+// Phone wording when the layout is the phone one (the same 768px breakpoint as
+// the CSS), the device reports touch, or the rider has just touched the screen.
+let routeDrawingLastPointer = null;
+const routeDrawingOnTouch = () =>
+  routeDrawingLastPointer === 'touch' ||
+  (routeDrawingLastPointer !== 'mouse' && matchMedia('(max-width: 768px), (hover: none), (pointer: coarse)').matches);
+
+// Rewords the help and the current status when the screen or the input changes.
+function refreshRouteDrawingWording() {
+  document.getElementById('route-drawing-help').textContent = routeDrawingText.help();
+  if (!routeDrawingActive()) return;
+  routeDrawingPreviewSignature = '';
+  scheduleRouteDrawingPreview();
+}
+matchMedia('(max-width: 768px), (hover: none), (pointer: coarse)').addEventListener('change', () => {
+  routeDrawingLastPointer = null;
+  refreshRouteDrawingWording();
+});
+addEventListener('pointerdown', event => {
+  const kind = event.pointerType === 'mouse' ? 'mouse' : 'touch';
+  if (kind === routeDrawingLastPointer) return;
+  routeDrawingLastPointer = kind;
+  refreshRouteDrawingWording();
+}, true);
+const routeDrawingText = {
+  start: () => `${routeDrawingOnTouch() ? 'Tap' : 'Click'} a green dot to set your start point.`,
+  next: () => `Start point set. ${routeDrawingOnTouch() ? 'Tap' : 'Click'} a green dot to choose your destination.`,
+  progress: blocks => `Route includes ${blocks} block${blocks === 1 ? '' : 's'}. ` + (routeDrawingOnTouch()
+    ? 'Tap another green dot to continue, or Finish route when you have arrived.'
+    : 'Click another green dot to continue; double-click or press Enter to finish.'),
+  help: () => routeDrawingOnTouch()
+    ? 'Tap green dots along the way you rode; the streets between them fill in. Drag a stop to move it, tap a stop to remove it, and Undo steps back.'
+    : 'Click green dots along the way you rode; the streets between them fill in. The blue line previews the next leg before you click. Drag a stop to move it, click a stop to remove it. Ctrl+Z undoes; Esc, Enter or a double-click finishes.',
+};
+let routeWaypointDeleteTimer = null;
 
 const routeDrawingPanelHeader = document.getElementById('route-panel-header');
 const routeDrawingPanelMinimizeButton = document.getElementById('route-panel-minimize');
@@ -944,8 +995,11 @@ window.addEventListener('resize', () => {
   routeDrawingPanel.style.top = `${Math.max(0, Math.min(window.innerHeight - 48, rect.top))}px`;
 });
 
+const typingInField = event =>
+  ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target?.tagName) || event.target?.isContentEditable;
+
 document.addEventListener('keydown', event => {
-  if (!routeDrawingActive()) return;
+  if (!routeDrawingActive() || typingInField(event)) return;
   if (event.key.toLowerCase() === 's' && !event.ctrlKey && !event.metaKey) {
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -960,11 +1014,18 @@ document.addEventListener('keydown', event => {
   if (event.key === 'Escape') {
     event.preventDefault();
     event.stopImmediatePropagation();
-    routeDrawingControls.querySelector('#cancel-button')?.click();
+    finishRouteDrawing();
   }
 }, true);
+// The library's own keypress handler (Enter finishes, s toggles snapping) does
+// not check for text fields, so typed keys must not reach it.
 document.addEventListener('keypress', event => {
-  if (routeDrawingActive() && event.key.toLowerCase() === 's') {
+  if (!routeDrawingActive()) return;
+  if (typingInField(event)) {
+    event.stopImmediatePropagation();
+  } else if (event.key === 'Enter') {
+    settleRouteDrawing();
+  } else if (event.key.toLowerCase() === 's') {
     event.preventDefault();
     event.stopImmediatePropagation();
   }
@@ -1030,6 +1091,7 @@ function collectVisibleRoadSegments() {
 
     const lines = roadGeometryLines(feature.geometry);
     roadsByGeometry.set(key, {
+      key,
       geometry: feature.geometry,
       featureId: tileId,
       props,
@@ -1112,7 +1174,10 @@ function matchRouteToRoadSegments(routeGeometry, roads) {
     }
   }
 
-  return { matched, unmatchedPieces, maxDistancePixels };
+  // A route that doubles back passes the same street twice; the survey rates it once.
+  const seen = new Set();
+  const unique = matched.filter(road => !seen.has(road.segmentId) && seen.add(road.segmentId));
+  return { matched: unique, unmatchedPieces, maxDistancePixels };
 }
 
 function routeRoadGroups(roads) {
@@ -1165,12 +1230,12 @@ function scheduleRouteDrawingPreview() {
       : { matched: [] };
     setRouteDrawingReview(mapping.matched);
     if (waypoints.length === 1) {
-      setRouteDrawingStatus('Start point set. Tap a green dot to choose your destination.');
+      setRouteDrawingStatus(routeDrawingText.next());
     } else if (waypoints.length > 1) {
       const blocks = mapping.matched.length;
-      setRouteDrawingStatus(`Route includes ${blocks} block${blocks === 1 ? '' : 's'}. Tap a green dot to add a route segment.`);
+      setRouteDrawingStatus(routeDrawingText.progress(blocks));
     } else {
-      setRouteDrawingStatus('Tap a green dot to set your start point.');
+      setRouteDrawingStatus(routeDrawingText.start());
     }
   });
 }
@@ -1209,21 +1274,42 @@ function applySnappedRoute(feature) {
 }
 
 function clearSelectedRoute() {
+  routeLastFinished = null;
+  routeDrawingEditing = null;
   clearSelection();
   routeDrawingActions.hidden = true;
   routeDrawingPanel.classList.remove('route-complete');
   setRouteDrawingReview([]);
   startRouteDrawing();
-  setRouteDrawingStatus('Route cleared. Tap a green dot to set your start point.');
+  setRouteDrawingStatus(`Route cleared. ${routeDrawingText.start()}`);
 }
 
+// Reopens the finished route with its stops in place, to drag or extend.
 function redrawSelectedRoute() {
+  const finished = routeLastFinished;
   clearSelection();
   routeDrawingActions.hidden = true;
   routeDrawingPanel.classList.remove('route-complete');
   setRouteDrawingReview([]);
   routeDrawingPanel.classList.remove('minimized');
   startRouteDrawing();
+  const waypoints = finished?.properties?.waypoints;
+  if (!waypoints?.length) return;
+  routeDrawingEditing = finished;
+  routeDrawingTool.inner.editExisting(waypoints.map(waypoint => ({ ...waypoint })));
+  routeDrawingLastWaypoints = waypoints.map(waypoint => ({ ...waypoint }));
+  refreshRouteDrawing();
+  scheduleRouteDrawingPreview();
+}
+
+// Cancelling an edit puts the finished route back as it was.
+function restoreEditedRoute() {
+  const finished = routeDrawingEditing;
+  routeDrawingEditing = null;
+  if (!finished) return false;
+  applySnappedRoute(finished);
+  setRouteDrawingStatus('Edit cancelled. Your route is unchanged.');
+  return true;
 }
 
 function rateSelectedRoute() {
@@ -1237,9 +1323,12 @@ function rateSelectedRoute() {
 
 let activeRouteRoadSegments = [];
 
+// Builds the graph from every tile in view, so wait for all of them, not the first.
 async function waitForSurveyRoadTiles() {
   const hasLoadedRoadFeatures = () =>
     Boolean(map.getSource('segments')) &&
+    map.isSourceLoaded('segments') &&
+    map.areTilesLoaded() &&
     map.querySourceFeatures('segments', { sourceLayer: 'survey_segments' }).length > 0;
   if (hasLoadedRoadFeatures()) return;
   await new Promise((resolve, reject) => {
@@ -1262,8 +1351,121 @@ async function waitForSurveyRoadTiles() {
   });
 }
 
+function buildRouteGraphBytes(roads) {
+  const graphBytes = routeGraphConvert(JSON.stringify({
+    type: 'FeatureCollection',
+    features: roads.flatMap(road => road.lines.map(line => ({
+      type: 'Feature',
+      geometry: { type: 'LineString', coordinates: line },
+      properties: {
+        name: road.routeName || road.segmentId,
+        forward_cost: routeLengthMeters([line]),
+        backward_cost: routeLengthMeters([line]),
+      },
+    }))),
+  }));
+  if (!graphBytes.length) throw new Error('The route graph converter returned an empty graph.');
+  return graphBytes;
+}
+
+// The zoom of the road tiles in view: the map's, capped at the source's maxzoom.
+function routeTileZoom() {
+  return Math.min(14, Math.floor(map.getZoom()));
+}
+
+// Moves each new road end onto an existing graph end within a few metres, so
+// streets from different zooms meet at one intersection instead of two.
+function snapRoadEndsToGraph(newRoads, existingRoads) {
+  const cell = 5e-5;
+  const cellKey = (lon, lat) => `${Math.floor(lon / cell)},${Math.floor(lat / cell)}`;
+  const grid = new Map();
+  for (const road of existingRoads) for (const line of road.lines) {
+    for (const end of [line[0], line[line.length - 1]]) {
+      const k = cellKey(end[0], end[1]);
+      if (!grid.has(k)) grid.set(k, []);
+      grid.get(k).push(end);
+    }
+  }
+  const metres = (a, b) => Math.hypot((a[0] - b[0]) * 111320 * Math.cos(a[1] * Math.PI / 180), (a[1] - b[1]) * 110540);
+  const nearest = point => {
+    const cx = Math.floor(point[0] / cell), cy = Math.floor(point[1] / cell);
+    let best = null;
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+      for (const end of grid.get(`${cx + dx},${cy + dy}`) || []) {
+        const d = metres(point, end);
+        if (d <= ROUTE_GRAPH_SNAP_METERS && (!best || d < best.d)) best = { end, d };
+      }
+    }
+    return best?.end;
+  };
+  for (const road of newRoads) for (const line of road.lines) {
+    for (const i of [0, line.length - 1]) {
+      const end = nearest(line[i]);
+      if (end) line[i] = [end[0], end[1]];
+    }
+  }
+}
+
+function routeDrawingDragging() {
+  return routeDrawingTouchDragging || routeDrawingMousePointerId !== null;
+}
+
+// Adds the streets now in view to the graph, keeping the route drawn so far.
+function refreshRouteGraph() {
+  routeGraphStale = false;
+  if (!routeDrawingTool?.loaded || !routeDrawingActive()) return;
+  if (routeDrawingDragging()) {
+    routeGraphStale = true;
+    return;
+  }
+  if (map.getZoom() < ROUTE_GRAPH_MIN_ZOOM) {
+    setRouteDrawingStatus('Zoom in to add the streets in this area.');
+    routeDrawingPreviewSignature = '';
+    return;
+  }
+  const zoom = routeTileZoom();
+  const added = collectVisibleRoadSegments().filter(road => {
+    if (routeGraphKeys.has(road.key)) return false;
+    // More pieces of a street from the same zoom are new tiles; from another
+    // zoom they are the same street again, in a slightly different shape.
+    const known = routeGraphSegmentZoom.get(road.segmentId);
+    return known === undefined || known === zoom;
+  });
+  if (!added.length) {
+    scheduleRouteDrawingPreview();
+    return;
+  }
+  snapRoadEndsToGraph(added, activeRouteRoadSegments);
+
+  const waypoints = getRouteDrawingWaypoints();
+  const roads = [...activeRouteRoadSegments, ...added];
+  routeDrawingTool.changeGraph(buildRouteGraphBytes(roads));
+  activeRouteRoadSegments = roads;
+  routeGraphKeys = new Set(roads.map(road => road.key));
+  for (const road of added) routeGraphSegmentZoom.set(road.segmentId, zoom);
+  patchRouteDrawingInner(routeDrawingTool.inner);
+  routeDrawingTool.inner.setRouteConfig({ avoid_doubling_back: false, extend_route: true });
+  if (waypoints.length) routeDrawingTool.inner.editExisting(waypoints);
+  map.getSource('route-network-nodes')?.setData(JSON.parse(routeDrawingTool.inner.debugSnappableNodes()));
+  routeDrawingPreviewSignature = '';
+  refreshRouteDrawing();
+  scheduleRouteDrawingPreview();
+}
+
 function leaveRouteDrawingMode(message) {
+  cancelPendingWaypointDelete();
   if (routeDrawingActive()) routeDrawingTool.stop();
+  setRouteDrawingReview([]);
+  routeDrawingPreviewSignature = '';
+  if (restoreEditedRoute()) {
+    routeDrawingPanel.classList.add('open');
+    if (map.getLayer('route-network-nodes')) {
+      map.setLayoutProperty('route-network-nodes', 'visibility', 'none');
+    }
+    document.getElementById('routeDrawingBtn').classList.remove('active');
+    return;
+  }
+  map.doubleClickZoom.enable();
   if (map.getLayer('route-network-nodes')) {
     map.setLayoutProperty('route-network-nodes', 'visibility', 'none');
   }
@@ -1281,6 +1483,64 @@ function refreshRouteDrawing() {
     if (undoButton.textContent !== 'Undo') undoButton.textContent = 'Undo';
     undoButton.disabled = routeDrawingUndoStack.length === 0;
   }
+}
+
+const routeEdgeKey = (a, b) =>
+  [a, b].map(c => `${c[0].toFixed(7)},${c[1].toFixed(7)}`).sort().join('|');
+
+// The library draws the leg to a hovered dot, or to a waypoint being dragged,
+// exactly like the clicked route. Edges not in the clicked route are marked
+// preview so they can be drawn apart.
+function markRoutePreview(rendered) {
+  const clicked = c => routeDrawingLastWaypoints.some(w =>
+    Math.abs(w.lon - c[0]) < 1e-7 && Math.abs(w.lat - c[1]) < 1e-7);
+  const provisional = rendered.features.some(f =>
+    f.geometry.type === 'Point' && /waypoint/.test(f.properties?.type || '') && !clicked(f.geometry.coordinates));
+  const lines = rendered.features.filter(f => f.geometry.type === 'LineString');
+  if (!provisional) {
+    routeCommittedEdges = new Set(lines.flatMap(f =>
+      f.geometry.coordinates.slice(1).map((c, i) => routeEdgeKey(f.geometry.coordinates[i], c))));
+    return;
+  }
+  const out = rendered.features.filter(f => f.geometry.type !== 'LineString');
+  for (const f of lines) {
+    const cs = f.geometry.coordinates;
+    let run = [cs[0]];
+    let runPreview = null;
+    const flush = () => {
+      if (run.length > 1) out.push({ ...f, geometry: { type: 'LineString', coordinates: run }, properties: { ...f.properties, preview: runPreview } });
+    };
+    for (let i = 1; i < cs.length; i++) {
+      const preview = !routeCommittedEdges.has(routeEdgeKey(cs[i - 1], cs[i]));
+      if (runPreview !== null && preview !== runPreview) { flush(); run = [cs[i - 1]]; }
+      runPreview = preview;
+      run.push(cs[i]);
+    }
+    flush();
+  }
+  rendered.features = out;
+}
+
+// Drops a previewed extension, keeping only the clicked points.
+function settleRouteDrawing() {
+  if (!routeDrawingActive()) return;
+  if (routeDrawingLastWaypoints.length) {
+    routeDrawingTool.inner.editExisting(routeDrawingLastWaypoints.map(waypoint => ({ ...waypoint })));
+  } else {
+    routeDrawingTool.inner.clearState();
+  }
+}
+
+function cancelPendingWaypointDelete() {
+  clearTimeout(routeWaypointDeleteTimer);
+  routeWaypointDeleteTimer = null;
+}
+
+// Esc, a double-click and the Finish button all end the route at the last clicked point.
+function finishRouteDrawing() {
+  if (!routeDrawingActive()) return;
+  cancelPendingWaypointDelete();
+  routeDrawingControls.querySelector('#finish-route-button')?.click();
 }
 
 function getRouteDrawingWaypoints(inner = routeDrawingTool.inner, includeHovered = false) {
@@ -1347,10 +1607,12 @@ function undoRouteDrawingAction() {
   scheduleRouteDrawingPreview();
 }
 
+// Listeners are installed once and read routeDrawingTool.inner on every event,
+// because refreshRouteGraph replaces it.
 function installRouteDrawingInteractionEnhancements() {
-  const inner = routeDrawingTool.inner;
-  if (inner.__rideScoreEnhanced) return;
-  inner.__rideScoreEnhanced = true;
+  patchRouteDrawingInner(routeDrawingTool.inner);
+  if (routeDrawingListenersInstalled) return;
+  routeDrawingListenersInstalled = true;
 
   const canvas = map.getCanvas();
   if (!canvas.dataset.routeDrawingDoubleClickGuard) {
@@ -1359,6 +1621,7 @@ function installRouteDrawingInteractionEnhancements() {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      finishRouteDrawing();
     }, true);
     canvas.dataset.routeDrawingDoubleClickGuard = 'true';
   }
@@ -1371,12 +1634,12 @@ function installRouteDrawingInteractionEnhancements() {
     const { point, lngLat } = getPointerMapPosition(event);
     const nearby = { x: point.x - 30, y: point.y };
     const radius = lngLat.distanceTo(map.unproject(nearby));
-    inner.onMouseMove(lngLat.lng, lngLat.lat, radius);
+    routeDrawingTool.inner.onMouseMove(lngLat.lng, lngLat.lat, radius);
   };
   canvas.addEventListener('pointerdown', event => {
     if (!routeDrawingActive() || event.pointerType !== 'mouse' || event.button !== 0) return;
     updateWaypointDrag(event);
-    const hoveredWaypoint = JSON.parse(inner.renderGeojson()).features.some(feature =>
+    const hoveredWaypoint = JSON.parse(routeDrawingTool.inner.renderGeojson()).features.some(feature =>
       feature.properties?.hovered &&
       feature.geometry?.type === 'Point' &&
       feature.properties?.type === 'snapped-waypoint'
@@ -1398,7 +1661,7 @@ function installRouteDrawingInteractionEnhancements() {
       );
       if (moved >= 4) {
         routeDrawingMousePointerCandidate = null;
-        if (!inner.onDragStart()) return;
+        if (!routeDrawingTool.inner.onDragStart()) return;
         routeDrawingMousePointerId = event.pointerId;
         map.dragPan.disable();
         canvas.setPointerCapture(event.pointerId);
@@ -1421,7 +1684,7 @@ function installRouteDrawingInteractionEnhancements() {
     }
     if (routeDrawingMousePointerId !== event.pointerId) return;
     routeDrawingMousePointerId = null;
-    inner.onMouseUp();
+    routeDrawingTool.inner.onMouseUp();
     map.dragPan.enable();
     refreshRouteDrawing();
     scheduleRouteDrawingPreview();
@@ -1431,6 +1694,91 @@ function installRouteDrawingInteractionEnhancements() {
   };
   canvas.addEventListener('pointerup', finishMouseWaypointDrag, true);
   canvas.addEventListener('pointercancel', finishMouseWaypointDrag, true);
+
+  // Map handlers run only while drawing; the library's own are gated the same way.
+  map.on('mousemove', scheduleRouteDrawingPreview);
+  map.on('click', () => {
+    if (!routeDrawingActive()) return;
+    if (routeDrawingWaypointClickHandled) {
+      routeDrawingWaypointClickHandled = false;
+      refreshRouteDrawing();
+      scheduleRouteDrawingPreview();
+      return;
+    }
+    const waypoints = getRouteDrawingWaypoints(routeDrawingTool.inner, true);
+    if (JSON.stringify(routeDrawingLastWaypoints) !== JSON.stringify(waypoints)) {
+      // Including the empty state, so the first point can be undone too.
+      routeDrawingUndoStack.push(routeDrawingLastWaypoints);
+      routeDrawingLastWaypoints = waypoints.map(waypoint => ({ ...waypoint }));
+    }
+    refreshRouteDrawing();
+    scheduleRouteDrawingPreview();
+  });
+  map.on('mouseup', () => {
+    if (!routeDrawingActive()) return;
+    refreshRouteDrawing();
+    scheduleRouteDrawingPreview();
+  });
+
+  let touchStartPoint = null;
+  let touchStartWaypoint = null;
+  let touchMoved = 0;
+  const endTouchDrag = event => {
+    if (!routeDrawingTouchDragging) return;
+    routeDrawingTouchDragging = false;
+    routeDrawingTool.inner.onMouseUp();
+    map.dragPan.enable();
+    // Lifted where it landed: a tap on the waypoint, which removes it, as a click does.
+    if (event?.type === 'touchend' && touchMoved < 8 && touchStartWaypoint) {
+      deleteHoveredWaypoint(routeDrawingTool.inner, touchStartWaypoint);
+    }
+    routeDrawingSuppressTouchClick = true;
+    setTimeout(() => { routeDrawingSuppressTouchClick = false; }, 500);
+    refreshRouteDrawing();
+    scheduleRouteDrawingPreview();
+  };
+  map.on('touchstart', event => {
+    if (!routeDrawingActive() || !event.lngLat || !event.point) return;
+    // A second finger is a pinch, not a waypoint drag.
+    if (event.originalEvent?.touches?.length > 1) {
+      endTouchDrag(event);
+      return;
+    }
+    const inner = routeDrawingTool.inner;
+    const nearby = { x: event.point.x - 30, y: event.point.y };
+    const radius = map.unproject(event.point).distanceTo(map.unproject(nearby));
+    inner.onMouseMove(event.lngLat.lng, event.lngLat.lat, radius);
+    touchStartPoint = event.point;
+    touchStartWaypoint = hoveredWaypointCoordinates(inner);
+    touchMoved = 0;
+    routeDrawingTouchDragging = inner.onDragStart();
+    if (routeDrawingTouchDragging) {
+      map.dragPan.disable();
+      event.originalEvent?.preventDefault();
+      refreshRouteDrawing();
+    }
+  });
+  map.on('touchmove', event => {
+    if (!routeDrawingActive() || !routeDrawingTouchDragging || !event.lngLat || !event.point) return;
+    touchMoved = Math.max(touchMoved, Math.hypot(event.point.x - touchStartPoint.x, event.point.y - touchStartPoint.y));
+    const nearby = { x: event.point.x - 30, y: event.point.y };
+    const radius = map.unproject(event.point).distanceTo(map.unproject(nearby));
+    routeDrawingTool.inner.onMouseMove(event.lngLat.lng, event.lngLat.lat, radius);
+    refreshRouteDrawing();
+    scheduleRouteDrawingPreview();
+  });
+  map.on('touchend', endTouchDrag);
+  map.on('touchcancel', endTouchDrag);
+
+  // The visible streets change with the view; rebuild once the new tiles have loaded.
+  map.on('moveend', () => { if (routeDrawingActive()) routeGraphStale = true; });
+  map.on('idle', () => { if (routeGraphStale) refreshRouteGraph(); });
+}
+
+// Wraps the library's handlers on one graph instance. Reapplied after each rebuild.
+function patchRouteDrawingInner(inner) {
+  if (inner.__rideScoreEnhanced) return;
+  inner.__rideScoreEnhanced = true;
 
   const originalDragStart = inner.onDragStart.bind(inner);
   inner.onDragStart = function (...args) {
@@ -1445,10 +1793,13 @@ function installRouteDrawingInteractionEnhancements() {
     const draggingEnd = end && point &&
       Math.abs(point[0] - end.lon) < 1e-7 &&
       Math.abs(point[1] - end.lat) < 1e-7;
+    const path = draggingEnd
+      ? JSON.parse(this.toFinalFeature() || 'null')?.geometry?.coordinates || []
+      : [];
     const started = originalDragStart(...args);
     routeDrawingDragBefore = started ? waypoints : null;
     routeDrawingEndpointDragBefore = started && draggingEnd && waypoints.length > 1
-      ? waypoints
+      ? { waypoints, path }
       : null;
     return started;
   };
@@ -1456,13 +1807,18 @@ function installRouteDrawingInteractionEnhancements() {
   const originalMouseUp = inner.onMouseUp.bind(inner);
   inner.onMouseUp = function (...args) {
     const before = routeDrawingDragBefore;
-    const savedRoute = routeDrawingEndpointDragBefore;
+    const saved = routeDrawingEndpointDragBefore;
     const endedDrag = originalMouseUp(...args);
-    if (endedDrag && savedRoute) {
+    if (endedDrag && saved) {
+      const savedRoute = saved.waypoints;
       const movedRoute = getRouteDrawingWaypoints(this);
       const oldEnd = savedRoute[savedRoute.length - 1];
       const newEnd = movedRoute[movedRoute.length - 1];
-      if (newEnd && movedRoute.length === savedRoute.length &&
+      // Dragged back onto the route: a plain move, which shortens it. Extending
+      // there would send the route back over itself.
+      const onRoute = newEnd && saved.path.some(([lon, lat]) =>
+        Math.abs(lon - newEnd.lon) < 1e-7 && Math.abs(lat - newEnd.lat) < 1e-7);
+      if (newEnd && !onRoute && movedRoute.length === savedRoute.length &&
           (Math.abs(newEnd.lon - oldEnd.lon) >= 1e-7 || Math.abs(newEnd.lat - oldEnd.lat) >= 1e-7)) {
         this.editExisting([...savedRoute, newEnd]);
       }
@@ -1480,93 +1836,72 @@ function installRouteDrawingInteractionEnhancements() {
   const originalClick = inner.onClick.bind(inner);
   inner.onClick = function (...args) {
     if (routeDrawingSuppressTouchClick) {
+      // The touch already did its work; the map click handler must not record it either.
       routeDrawingSuppressTouchClick = false;
+      routeDrawingWaypointClickHandled = true;
       return;
     }
-    const hoveredWaypoint = JSON.parse(this.renderGeojson()).features.find(feature =>
-      feature.properties?.hovered &&
-      feature.geometry?.type === 'Point' &&
-      feature.properties?.type === 'snapped-waypoint'
-    );
-    if (hoveredWaypoint) {
-      const waypoints = routeDrawingLastWaypoints.map(waypoint => ({ ...waypoint }));
-      const [lon, lat] = hoveredWaypoint.geometry.coordinates;
-      const waypointIndex = waypoints.findIndex(waypoint =>
-        Math.abs(waypoint.lon - lon) < 1e-7 &&
-        Math.abs(waypoint.lat - lat) < 1e-7
-      );
-      if (waypointIndex >= 0) {
-        routeDrawingUndoStack.push(waypoints);
-        waypoints.splice(waypointIndex, 1);
-        if (waypoints.length) {
-          this.editExisting(waypoints);
-        } else {
-          this.clearState();
-        }
-        routeDrawingLastWaypoints = waypoints.map(waypoint => ({ ...waypoint }));
-        routeDrawingWaypointClickHandled = true;
-        return;
-      }
+    const hovered = hoveredWaypointCoordinates(this);
+    const last = routeDrawingLastWaypoints[routeDrawingLastWaypoints.length - 1];
+    if (hovered && last && Math.abs(hovered[0] - last.lon) < 1e-7 && Math.abs(hovered[1] - last.lat) < 1e-7) {
+      cancelPendingWaypointDelete();
+      routeWaypointDeleteTimer = setTimeout(() => {
+        routeWaypointDeleteTimer = null;
+        if (!routeDrawingActive() || !deleteHoveredWaypoint(routeDrawingTool.inner, hovered)) return;
+        refreshRouteDrawing();
+        scheduleRouteDrawingPreview();
+      }, 500);
+      routeDrawingWaypointClickHandled = true;
+      return;
+    }
+    if (deleteHoveredWaypoint(this)) {
+      routeDrawingWaypointClickHandled = true;
+      return;
     }
     originalClick(...args);
   };
+}
 
-  map.on('mousemove', scheduleRouteDrawingPreview);
-  map.on('click', () => {
-    if (routeDrawingWaypointClickHandled) {
-      routeDrawingWaypointClickHandled = false;
-      refreshRouteDrawing();
-      scheduleRouteDrawingPreview();
-      return;
-    }
-    const waypoints = getRouteDrawingWaypoints(inner, true);
-    if (JSON.stringify(routeDrawingLastWaypoints) !== JSON.stringify(waypoints)) {
-      if (routeDrawingLastWaypoints.length > 0) {
-        routeDrawingUndoStack.push(routeDrawingLastWaypoints);
-      }
-      routeDrawingLastWaypoints = waypoints.map(waypoint => ({ ...waypoint }));
-    }
-    refreshRouteDrawing();
-    scheduleRouteDrawingPreview();
-  });
-  map.on('mouseup', () => {
-    refreshRouteDrawing();
-    scheduleRouteDrawingPreview();
-  });
-  map.on('touchstart', event => {
-    if (!routeDrawingActive() || !event.lngLat || !event.point) return;
-    const nearby = { x: event.point.x - 30, y: event.point.y };
-    const radius = map.unproject(event.point).distanceTo(map.unproject(nearby));
-    inner.onMouseMove(event.lngLat.lng, event.lngLat.lat, radius);
-    routeDrawingTouchDragging = inner.onDragStart();
-    if (routeDrawingTouchDragging) {
-      map.dragPan.disable();
-      event.originalEvent?.preventDefault();
-      refreshRouteDrawing();
-    }
-  });
-  map.on('touchmove', event => {
-    if (!routeDrawingActive() || !routeDrawingTouchDragging || !event.lngLat || !event.point) return;
-    const nearby = { x: event.point.x - 30, y: event.point.y };
-    const radius = map.unproject(event.point).distanceTo(map.unproject(nearby));
-    inner.onMouseMove(event.lngLat.lng, event.lngLat.lat, radius);
-    refreshRouteDrawing();
-    scheduleRouteDrawingPreview();
-  });
-  map.on('touchend', () => {
-    if (!routeDrawingTouchDragging) return;
-    inner.onMouseUp();
-    routeDrawingTouchDragging = false;
-    map.dragPan.enable();
-    routeDrawingSuppressTouchClick = true;
-    setTimeout(() => { routeDrawingSuppressTouchClick = false; }, 500);
-    refreshRouteDrawing();
-    scheduleRouteDrawingPreview();
-  });
+function hoveredWaypointCoordinates(inner) {
+  return JSON.parse(inner.renderGeojson()).features.find(feature =>
+    feature.properties?.hovered &&
+    feature.geometry?.type === 'Point' &&
+    feature.properties?.type === 'snapped-waypoint'
+  )?.geometry.coordinates || null;
+}
+
+// Removes the waypoint at these coordinates, or under the pointer. Returns whether it did.
+function deleteHoveredWaypoint(inner, coordinates = hoveredWaypointCoordinates(inner)) {
+  if (!coordinates) return false;
+  const waypoints = routeDrawingLastWaypoints.map(waypoint => ({ ...waypoint }));
+  const [lon, lat] = coordinates;
+  const waypointIndex = waypoints.findIndex(waypoint =>
+    Math.abs(waypoint.lon - lon) < 1e-7 &&
+    Math.abs(waypoint.lat - lat) < 1e-7
+  );
+  if (waypointIndex < 0) return false;
+  routeDrawingUndoStack.push(waypoints.map(waypoint => ({ ...waypoint })));
+  waypoints.splice(waypointIndex, 1);
+  if (waypoints.length) {
+    inner.editExisting(waypoints);
+  } else {
+    inner.clearState();
+  }
+  routeDrawingLastWaypoints = waypoints.map(waypoint => ({ ...waypoint }));
+  return true;
 }
 
 function styleRouteDrawingLayers() {
   if (!map.getLayer('route-points')) return;
+  const source = map.getSource('route-snapper');
+  if (source && !source.__previewMarked) {
+    const setData = source.setData.bind(source);
+    source.setData = data => {
+      if (data?.features) markRoutePreview(data);
+      return setData(data);
+    };
+    source.__previewMarked = true;
+  }
   map.setPaintProperty('route-points', 'circle-radius', [
     'match',
     ['get', 'type'],
@@ -1584,6 +1919,11 @@ function styleRouteDrawingLayers() {
   map.setPaintProperty('route-points', 'circle-stroke-width', 2);
   if (map.getLayer('route-lines')) {
     map.setPaintProperty('route-lines', 'line-width', 4);
+    // Clicked route red; the leg to the dot under the pointer (or a dragged one) lighter blue.
+    map.setPaintProperty('route-lines', 'line-color',
+      ['case', ['boolean', ['get', 'preview'], false], '#2563eb', ['get', 'snapped'], 'red', 'blue']);
+    map.setPaintProperty('route-lines', 'line-opacity',
+      ['case', ['boolean', ['get', 'preview'], false], 0.55, 1]);
   }
   if (!map.getSource('route-network-nodes')) {
     const nodes = JSON.parse(routeDrawingTool.inner.debugSnappableNodes());
@@ -1617,10 +1957,13 @@ function startRouteDrawing() {
   routeDrawingActions.hidden = true;
   document.getElementById('routeDrawingBtn').classList.add('active');
   routeDrawingTool.start();
+  map.doubleClickZoom.disable();
   routeDrawingTool.inner.setRouteConfig({ avoid_doubling_back: false, extend_route: true });
   routeDrawingPreviewSignature = '';
   routeDrawingUndoStack = [];
   routeDrawingLastWaypoints = [];
+  routeCommittedEdges = new Set();
+  cancelPendingWaypointDelete();
   routeDrawingEndpointDragBefore = null;
   routeDrawingDragBefore = null;
   routeDrawingTouchDragging = false;
@@ -1632,24 +1975,44 @@ function startRouteDrawing() {
   }
   customizeRouteDrawingControls();
   setRouteDrawingReview([]);
-  setRouteDrawingStatus('Tap a green dot to set your start point.');
+  refreshRouteDrawingWording();
+  setRouteDrawingStatus(routeDrawingText.start());
+  // A new session may be in a different area from the last one.
+  refreshRouteGraph();
 }
 
 function attachRouteDrawingEvents() {
   routeDrawingControls.addEventListener('activate', () => {
     document.getElementById('routeDrawingBtn').classList.add('active');
     customizeRouteDrawingControls();
-    setRouteDrawingStatus('Tap a green dot to set your start point.');
+    setRouteDrawingStatus(routeDrawingText.start());
   });
+  routeDrawingControls.addEventListener('click', event => {
+    if (event.target.closest('#finish-route-button, #cancel-button')) {
+      cancelPendingWaypointDelete();
+      settleRouteDrawing();
+    }
+  }, true);
   routeDrawingControls.addEventListener('no-new-route', () => {
+    map.doubleClickZoom.enable();
+    setRouteDrawingReview([]);
+    routeDrawingPreviewSignature = '';
+    routeCommittedEdges = new Set();
+    if (map.getLayer('route-network-nodes')) {
+      map.setLayoutProperty('route-network-nodes', 'visibility', 'none');
+    }
+    if (restoreEditedRoute()) return;
     document.getElementById('routeDrawingBtn').classList.remove('active');
-    setRouteDrawingStatus('No route was added. Tap Draw route to try again.');
+    setRouteDrawingStatus('No route was added. Choose Draw route to try again.');
   });
   routeDrawingControls.addEventListener('new-route', event => {
+    map.doubleClickZoom.enable();
     document.getElementById('routeDrawingBtn').classList.remove('active');
     if (map.getLayer('route-network-nodes')) {
       map.setLayoutProperty('route-network-nodes', 'visibility', 'none');
     }
+    routeDrawingEditing = null;
+    routeLastFinished = event.detail;
     try {
       applySnappedRoute(event.detail);
     } catch (error) {
@@ -1693,21 +2056,11 @@ async function toggleRouteDrawing() {
       'https://dabreegster.github.io/route_snapper/geojson-to-route-snapper/pkg/geojson_to_route_snapper.js'
     );
     await initGeoJsonConverter();
+    routeGraphConvert = convert;
 
-    const graphBytes = convert(JSON.stringify({
-      type: 'FeatureCollection',
-      features: activeRouteRoadSegments.flatMap(road => road.lines.map(line => ({
-        type: 'Feature',
-        geometry: { type: 'LineString', coordinates: line },
-        properties: {
-          name: road.routeName || road.segmentId,
-          forward_cost: routeLengthMeters([line]),
-          backward_cost: routeLengthMeters([line]),
-        },
-      }))),
-    }));
-    if (!graphBytes.length) throw new Error('The route graph converter returned an empty graph.');
-
+    const graphBytes = buildRouteGraphBytes(activeRouteRoadSegments);
+    routeGraphKeys = new Set(activeRouteRoadSegments.map(road => road.key));
+    routeGraphSegmentZoom = new Map(activeRouteRoadSegments.map(road => [road.segmentId, routeTileZoom()]));
     routeDrawingTool = new RouteDrawingTool(map, graphBytes, routeDrawingControls);
     attachRouteDrawingEvents();
     const toolReady = routeDrawingTool.loaded
