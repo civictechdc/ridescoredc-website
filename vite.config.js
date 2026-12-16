@@ -29,9 +29,7 @@ export default defineConfig(({ mode }) => {
   return {
     root: 'frontend',
 
-    // Two pages, no client-side router. Without this, every address that
-    // matches no file is answered with the root page rather than a 404, which
-    // hides a typo in a link or a filename behind a page that loads fine.
+    // No client-side router: unknown addresses 404 instead of serving the map.
     appType: 'mpa',
 
     plugins: [folderIndex()],

@@ -103,3 +103,15 @@ def test_submission_db_error():
         with TestClient(app) as c:
             response = c.post("/api/submissions", json=VALID_PAYLOAD)
     assert response.status_code == 500
+
+
+# ── addresses ─────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize(
+    "method, path",
+    [("POST", "/api/submissions/"), ("GET", "/health/")],
+)
+def test_trailing_slash_is_not_found(client, method, path):
+    response = client.request(method, path, json=VALID_PAYLOAD, follow_redirects=False)
+    assert response.status_code == 404
+    assert "location" not in response.headers

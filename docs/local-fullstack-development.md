@@ -222,7 +222,7 @@ says a migration ran; it cannot know the file changed afterwards.
 
 Open **<http://localhost:8000>** — the map, with streets colored by score.
 
-Open **<http://localhost:8000/survey>** — plain map for user feedback.
+Open **<http://localhost:8000/survey/>** — plain map for user feedback.
 
 
 Test from the command line:
@@ -299,10 +299,20 @@ Everything arrives at nginx on port 8000, and nginx decides what happens next:
 
 | you ask for | answered by | reading |
 |---|---|---|
-| `/`, `/survey` | nginx, straight from disk | `frontend/` |
+| `/`, `/survey/` | nginx, straight from disk | `frontend/` |
 | `/tiles/...` | Martin | the `serving` area of the database |
 | `/api/...` | the API | the `app` area of the database |
 | anything else | nginx | a 404, which never reaches the API |
+
+**Each page has one address: its folder, with the slash.** `/survey` is redirected to
+`/survey/` rather than served, and a redirect names only the path, so it stays on the host
+and port you used. An API route has one address too: `/api/submissions/` is a 404, not a
+redirect. The servers follow the same rules, from `nginx/server.conf.example`.
+
+```bash
+npm run check:urls                                  # this stack
+npm run check:urls -- https://dev.ridescoredc.com   # staging, after changing its nginx
+```
 
 **The map never touches the API.** Streets, scores and crashes all come from Martin
 reading the database directly. The API is involved only when a survey is submitted.
