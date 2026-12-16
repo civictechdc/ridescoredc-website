@@ -12,6 +12,7 @@
     "data": "uv run scripts/load_data.py",
     "migrate": "uv run scripts/migrate.py",
     "migrate:list": "uv run scripts/migrate.py --list",
+    "check:urls": "node scripts/check-urls.mjs",
     "setup": "npm run data && npm run migrate"
   },
   "devDependencies": {

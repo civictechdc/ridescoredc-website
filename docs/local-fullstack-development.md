@@ -304,6 +304,16 @@ Everything arrives at nginx on port 8000, and nginx decides what happens next:
 | `/api/...` | the API | the `app` area of the database |
 | anything else | nginx | a 404, which never reaches the API |
 
+**Each page has one address: its folder, with the slash.** `/survey` is redirected to
+`/survey/` rather than served, and a redirect names only the path, so it stays on the host
+and port you used. An API route has one address too: `/api/submissions/` is a 404, not a
+redirect. The servers follow the same rules, from `nginx/server.conf.example`.
+
+```bash
+npm run check:urls                                  # this stack
+npm run check:urls -- https://dev.ridescoredc.com   # staging, after changing its nginx
+```
+
 **The map never touches the API.** Streets, scores and crashes all come from Martin
 reading the database directly. The API is involved only when a survey is submitted.
 

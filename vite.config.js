@@ -1,6 +1,7 @@
 import { defineConfig, loadEnv } from 'vite';
 
 import { reportEnv } from './scripts/check-env.mjs';
+import { folderIndex } from './scripts/folder-index.mjs';
 
 // Vite is a development tool here and is never deployed. It serves the pages
 // from frontend/, the same files nginx and FastAPI serve in production, and
@@ -27,6 +28,12 @@ export default defineConfig(({ mode }) => {
 
   return {
     root: 'frontend',
+
+    // No client-side router: unknown addresses 404 instead of serving the map.
+    appType: 'mpa',
+
+    plugins: [folderIndex()],
+
     server: {
       proxy: {
         '/tiles': forward,
