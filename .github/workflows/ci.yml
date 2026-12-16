@@ -106,7 +106,9 @@ jobs:
             -v "$PWD/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro" \
             -v "$PWD/frontend:/usr/share/nginx/html:ro" \
             nginx:1.27-alpine
-          curl --retry 30 --retry-delay 1 --retry-connrefused -fsS -o /dev/null http://localhost:8000/
+          # Retry all errors: Docker accepts on 8000 before nginx is up, then resets.
+          curl --retry 30 --retry-delay 1 --retry-all-errors -fsS -o /dev/null http://localhost:8000/ \
+            || { docker logs nginx; exit 1; }
       - run: node scripts/check-urls.mjs --pages-only --strict http://localhost:8000
 
   stage:
