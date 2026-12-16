@@ -45,7 +45,9 @@ async def lifespan(app: FastAPI):
     yield
 
 
-app = FastAPI(lifespan=lifespan)
+# One address per route: a trailing slash is a 404, not a redirect built
+# behind the proxy (which loses the port locally).
+app = FastAPI(lifespan=lifespan, redirect_slashes=False)
 
 app.add_middleware(
     CORSMiddleware,
